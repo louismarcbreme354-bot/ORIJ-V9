@@ -1,75 +1,121 @@
 export default {
   async fetch(request, env) {
-    const cors = {
+    const headers = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
     };
 
+    const reply = (data, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers
+      });
+
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers: cors });
+      return new Response(null, { status: 204, headers });
+    }
+
+    if (request.method !== "GET") {
+      return reply({ error: "Method not allowed" }, 405);
     }
 
     const url = new URL(request.url);
 
-    if (!env.OTCFEED_API_KEY) {
-      return Response.json(
-        { error: "API key missing" },
-        { status: 500, headers: cors }
-      );
+    if (url.pathname === "/health") {
+      return reply({
+        ok: true,
+        service: "ORIJ TRADING AI PRO",
+        otcfeed_key_configured: !!env.OTCFEED_API_KEY
+      });
     }
 
     if (url.pathname !== "/candles") {
-      return Response.json(
-        { error: "Unknown endpoint" },
-        { status: 404, headers: cors }
-      );
+      return reply({ error: "Unknown endpoint" }, 404);
+    }
+
+    if (!env.OTCFEED_API_KEY) {
+      return reply({ error: "OTCFeed API key missing" }, 500);
     }
 
     const symbol = url.searchParams.get("symbol") || "";
     const tf = url.searchParams.get("tf") || "1m";
-    const limit = Number(url.searchParams.get("limit") || 100);
+    const limit = Number(url.searchParams.get("limit") || 200);
 
-    if (!symbol.startsWith("po.") || !symbol.endsWith("_otc")) {
-      return Response.json(
-        { error: "Invalid OTC symbol" },
-        { status: 400, headers: cors }
-      );
+    if (!/^po\.[A-Z0-9]+_otc$/.test(symbol)) {
+      return reply({ error: "Invalid Pocket Option OTC symbol" }, 400);
     }
 
-    if (!["1m", "5m", "15m"].includes(tf) ||
-        !Number.isInteger(limit) || limit < 1 || limit > 500) {
-      return Response.json(
-        { error: "Invalid timeframe or limit" },
-        { status: 400, headers: cors }
-      );
+    if (
+      !["1m", "5m", "15m"].includes(tf) ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 5000
+    ) {
+      return reply({ error: "Invalid timeframe or limit" }, 400);
     }
 
     try {
-      const response = await fetch(
-        "https://otcfeed.com/v1/candles?symbol=" +
-        encodeURIComponent(symbol) +
-        "&tf=" + tf +
-        "&limit=" + limit,
-        {
-          headers: {
-            "Authorization": "Bearer " + env.OTCFEED_API_KEY
-          }
-        }
+      const apiUrl = new URL(
+        "https://otcfeed.com/v1/candles"
       );
 
-      const data = await response.json();
+      apiUrl.searchParams.set("symbol", symbol);
+      apiUrl.searchParams.set("tf", tf);
+      apiUrl.searchParams.set("limit", String(limit));
 
-      return Response.json(data, {
-        status: response.status,
-        headers: cors
+      const response = await fetch(apiUrl.toString(), {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${env.OTCFEED_API_KEY}`,
+          "Accept": "application/json"
+        }
+      });
+
+      const body = await response.text();
+
+      let data;
+
+      try {
+        data = JSON.parse(body);
+      } catch {
+        return reply({
+          error: "Invalid response from OTCFeed",
+          status: response.status
+        }, 502);
+      }
+
+      if (!response.ok) {
+        return reply({
+          error: "OTCFeed request failed",
+          details: data
+        }, response.status);
+      }
+
+      if (!Array.isArray(data.candles)) {
+        return reply({
+          error: "No valid candle data received",
+          details: data
+        }, 502);
+      }
+
+      return reply({
+        ok: true,
+        source: "OTCFeed",
+        broker: "Pocket Option",
+        symbol,
+        timeframe: tf,
+        count: data.candles.length,
+        payout: data.payout || null,
+        candles: data.candles
       });
 
     } catch (error) {
-      return Response.json(
-        { error: "OTCFeed connection failed" },
-        { status: 502, headers: cors }
-      );
+      return reply({
+        error: "OTCFeed connection failed"
+      }, 502);
     }
   }
 };
