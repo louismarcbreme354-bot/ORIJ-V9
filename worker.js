@@ -1,4 +1,4 @@
-export default {
+ORIJ TRADING AI PRO - deploymentexport default {
   async fetch(request, env) {
     const headers = {
       "Access-Control-Allow-Origin": "*",
