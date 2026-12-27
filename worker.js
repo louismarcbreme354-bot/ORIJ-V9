@@ -1,4 +1,5 @@
 // ORIJ TRADING AI PRO - deployment
+// ORIJ TRADING AI PRO - deployment retry
 export default {
   async fetch(request, env) {
     const headers = {
