@@ -1,3 +1,9 @@
+/* =====================================================
+   ORIJ TRADING AI PRO
+   WORKER.JS — PART 1/3
+   API CONNECTIONS + CANDLE MANAGEMENT
+===================================================== */
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store",
@@ -21,9 +27,21 @@ function cors() {
 }
 
 const TF = {
-  "1m": { otc: "1m", twelve: "1min", seconds: 60 },
-  "5m": { otc: "5m", twelve: "5min", seconds: 300 },
-  "15m": { otc: "15m", twelve: "15min", seconds: 900 }
+  "1m": {
+    otc: "1m",
+    twelve: "1min",
+    seconds: 60
+  },
+  "5m": {
+    otc: "5m",
+    twelve: "5min",
+    seconds: 300
+  },
+  "15m": {
+    otc: "15m",
+    twelve: "15min",
+    seconds: 900
+  }
 };
 
 function number(value, fallback = 0) {
@@ -35,45 +53,109 @@ function normalizeSymbol(symbol) {
   return String(symbol || "").trim().toUpperCase();
 }
 
-function normalizeCandles(rows) {
+function parseCandleTime(value) {
+  if (typeof value === "number") {
+    return value > 1000000000000
+      ? Math.floor(value / 1000)
+      : Math.floor(value);
+  }
+
+  if (typeof value === "string") {
+    const n = Number(value);
+
+    if (Number.isFinite(n) && n > 0) {
+      return n > 1000000000000
+        ? Math.floor(n / 1000)
+        : Math.floor(n);
+    }
+
+    const parsed = Date.parse(value);
+
+    if (Number.isFinite(parsed)) {
+      return Math.floor(parsed / 1000);
+    }
+  }
+
+  return 0;
+}
+
+function normalizeCandles(rows, timeframe) {
   if (!Array.isArray(rows)) return [];
 
-  return rows.map(c => ({
-    time: number(c.time ?? c.timestamp ?? c.datetime),
-    open: number(c.open),
-    high: number(c.high),
-    low: number(c.low),
-    close: number(c.close),
-    volume: number(c.volume),
-    complete: c.complete !== false &&
-              c.is_closed !== false &&
-              String(c.status || "").toLowerCase() !== "open"
-  }))
+  const seconds = TF[timeframe]?.seconds || 60;
+  const now = Math.floor(Date.now() / 1000);
+
+  return rows.map(c => {
+    const time = parseCandleTime(
+      c.time ??
+      c.timestamp ??
+      c.datetime ??
+      c.date
+    );
+
+    const explicitStatus =
+      c.complete ??
+      c.is_closed ??
+      c.closed;
+
+    let complete;
+
+    if (typeof explicitStatus === "boolean") {
+      complete = explicitStatus;
+    } else {
+      complete = time > 0 && (time + seconds) <= now;
+    }
+
+    if (
+      String(c.status || "").toLowerCase() === "open"
+    ) {
+      complete = false;
+    }
+
+    return {
+      time,
+      open: number(c.open),
+      high: number(c.high),
+      low: number(c.low),
+      close: number(c.close),
+      volume: number(c.volume),
+      complete
+    };
+  })
   .filter(c =>
     c.time > 0 &&
     c.open > 0 &&
     c.high > 0 &&
     c.low > 0 &&
-    c.close > 0
+    c.close > 0 &&
+    c.high >= c.low
   )
-  .sort((a, b) => a.time - b.time);
+  .sort((a, b) => a.time - b.time)
+  .filter((c, index, arr) =>
+    index === 0 || c.time !== arr[index - 1].time
+  );
 }
 
 async function fetchJSON(url, headers = {}) {
   const response = await fetch(url, {
+    method: "GET",
     headers: {
       "accept": "application/json",
       ...headers
-    }
+    },
+    signal: AbortSignal.timeout(15000)
   });
 
   const text = await response.text();
 
   let data;
+
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error("Repons API a pa yon JSON valab.");
+    throw new Error(
+      "API a voye yon repons ki pa JSON."
+    );
   }
 
   if (!response.ok) {
@@ -84,16 +166,27 @@ async function fetchJSON(url, headers = {}) {
     );
   }
 
+  if (
+    data &&
+    data.status === "error"
+  ) {
+    throw new Error(
+      data.message || "API a retounen yon erè."
+    );
+  }
+
   return data;
 }
 
-/* =========================
-   POCKET OPTION OTC / OTCFEED
-========================= */
+/* =====================================================
+   POCKET OPTION OTC — OTCFEED
+===================================================== */
 
 async function getOTCSymbols(env) {
   if (!env.OTCFEED_API_KEY) {
-    throw new Error("OTCFEED_API_KEY pa konfigire.");
+    throw new Error(
+      "OTCFEED_API_KEY pa konfigire nan Cloudflare."
+    );
   }
 
   const data = await fetchJSON(
@@ -129,6 +222,12 @@ async function getOTCSymbols(env) {
 }
 
 async function getOTCCandles(env, symbol, timeframe) {
+  if (!env.OTCFEED_API_KEY) {
+    throw new Error(
+      "OTCFEED_API_KEY pa konfigire."
+    );
+  }
+
   const tf = TF[timeframe];
 
   if (!tf) {
@@ -151,27 +250,34 @@ async function getOTCCandles(env, symbol, timeframe) {
     ? data
     : data.candles || data.data || [];
 
-  return normalizeCandles(rows);
+  return normalizeCandles(rows, timeframe);
 }
 
-/* =========================
-   FOREX / TWELVE DATA
-========================= */
+/* =====================================================
+   FOREX — TWELVE DATA
+===================================================== */
 
 async function getForexSymbols(env) {
   if (!env.TWELVE_DATA_API_KEY) {
-    throw new Error("TWELVE_DATA_API_KEY pa konfigire.");
+    throw new Error(
+      "TWELVE_DATA_API_KEY pa konfigire nan Cloudflare."
+    );
   }
 
-  const data = await fetchJSON(
+  const url = new URL(
     "https://api.twelvedata.com/forex_pairs"
   );
 
-  if (data.status === "error") {
-    throw new Error(data.message || "Forex API error.");
-  }
+  url.searchParams.set(
+    "apikey",
+    env.TWELVE_DATA_API_KEY
+  );
 
-  const list = data.data || data;
+  const data = await fetchJSON(url.toString());
+
+  const list = Array.isArray(data)
+    ? data
+    : data.data || [];
 
   return list
     .filter(item =>
@@ -181,13 +287,22 @@ async function getForexSymbols(env) {
     )
     .map(item => ({
       symbol: item.symbol,
-      name: item.currency_base + "/" + item.currency_quote,
+      name:
+        item.currency_base +
+        "/" +
+        item.currency_quote,
       market: "forex",
       payout: 0
     }));
 }
 
 async function getForexCandles(env, symbol, timeframe) {
+  if (!env.TWELVE_DATA_API_KEY) {
+    throw new Error(
+      "TWELVE_DATA_API_KEY pa konfigire."
+    );
+  }
+
   const tf = TF[timeframe];
 
   if (!tf) {
@@ -207,41 +322,54 @@ async function getForexCandles(env, symbol, timeframe) {
   const data = await fetchJSON(url.toString());
 
   if (data.status === "error" || data.code) {
-    throw new Error(data.message || "Forex candles error.");
+    throw new Error(
+      data.message || "Forex candles error."
+    );
   }
 
-  return normalizeCandles(
-    (data.values || []).map(c => ({
-      time: Math.floor(
-        new Date(c.datetime.replace(" ", "T") + "Z").getTime() / 1000
-      ),
-      open: c.open,
-      high: c.high,
-      low: c.low,
-      close: c.close,
-      volume: c.volume,
-      complete: true
-    }))
-  );
-}/* =========================
-   TECHNICAL INDICATORS
-========================= */
+  const rows = (data.values || []).map(c => ({
+    time: parseCandleTime(
+      c.datetime && c.datetime.includes("T")
+        ? c.datetime
+        : String(c.datetime || "").replace(" ", "T") + "Z"
+    ),
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    volume: c.volume
+  }));
+
+  return normalizeCandles(rows, timeframe);
+}/* =====================================================
+   ORIJ TRADING AI PRO
+   WORKER.JS — PART 2/3
+   TECHNICAL INDICATORS + MARKET ANALYSIS
+===================================================== */
 
 function calculateEMA(values, period) {
-  if (values.length < period) return null;
+  if (!Array.isArray(values) || values.length < period) {
+    return null;
+  }
 
   const multiplier = 2 / (period + 1);
-  let ema = values[0];
 
-  for (let i = 1; i < values.length; i++) {
-    ema = (values[i] - ema) * multiplier + ema;
+  let ema = values
+    .slice(0, period)
+    .reduce((sum, value) => sum + value, 0) / period;
+
+  for (let i = period; i < values.length; i++) {
+    ema =
+      (values[i] - ema) * multiplier + ema;
   }
 
   return ema;
 }
 
 function calculateRSI(values, period = 14) {
-  if (values.length <= period) return null;
+  if (!Array.isArray(values) || values.length <= period) {
+    return null;
+  }
 
   let gains = 0;
   let losses = 0;
@@ -269,7 +397,12 @@ function calculateRSI(values, period = 14) {
       ((averageLoss * (period - 1)) + loss) / period;
   }
 
+  if (averageGain === 0 && averageLoss === 0) {
+    return 50;
+  }
+
   if (averageLoss === 0) return 100;
+  if (averageGain === 0) return 0;
 
   const rs = averageGain / averageLoss;
 
@@ -277,7 +410,9 @@ function calculateRSI(values, period = 14) {
 }
 
 function calculateATR(candles, period = 14) {
-  if (candles.length <= period) return null;
+  if (!Array.isArray(candles) || candles.length <= period) {
+    return null;
+  }
 
   const ranges = [];
 
@@ -294,36 +429,55 @@ function calculateATR(candles, period = 14) {
     ranges.push(range);
   }
 
+  if (ranges.length < period) return null;
+
   let atr = ranges
     .slice(0, period)
     .reduce((sum, value) => sum + value, 0) / period;
 
   for (let i = period; i < ranges.length; i++) {
-    atr = ((atr * (period - 1)) + ranges[i]) / period;
+    atr =
+      ((atr * (period - 1)) + ranges[i]) / period;
   }
 
   return atr;
 }
 
-/* =========================
-   MARKET ANALYSIS
-========================= */
+/* =====================================================
+   SINGLE TIMEFRAME ANALYSIS
+===================================================== */
 
-function analyzeCandles(rawCandles) {
-  const candles = rawCandles.filter(c => c.complete);
+function analyzeCandles(rawCandles, timeframe = "1m") {
+  const candles = (rawCandles || [])
+    .filter(c => c.complete === true)
+    .sort((a, b) => a.time - b.time);
 
   if (candles.length < 40) {
     return {
       signal: "WAIT",
       confirmation: 0,
-      reason: "Pa gen ase bouji fèmen pou analiz."
+      reason: "Pa gen ase bouji fèmen pou analiz.",
+      candleTime: null
+    };
+  }
+
+  const last = candles[candles.length - 1];
+  const previous = candles[candles.length - 2];
+
+  const seconds = TF[timeframe]?.seconds || 60;
+  const now = Math.floor(Date.now() / 1000);
+
+  // Pa bay siyal si dènye bouji fèmen an twò ansyen.
+  if (now - (last.time + seconds) > seconds * 3) {
+    return {
+      signal: "WAIT",
+      confirmation: 0,
+      reason: "Done mache a pa ase resan.",
+      candleTime: last.time
     };
   }
 
   const closes = candles.map(c => c.close);
-
-  const last = candles[candles.length - 1];
-  const previous = candles[candles.length - 2];
 
   const ema12 = calculateEMA(closes, 12);
   const ema26 = calculateEMA(closes, 26);
@@ -334,27 +488,34 @@ function analyzeCandles(rawCandles) {
     ema12 === null ||
     ema26 === null ||
     rsi === null ||
-    atr === null
+    atr === null ||
+    !Number.isFinite(atr) ||
+    atr <= 0
   ) {
     return {
       signal: "WAIT",
       confirmation: 0,
-      reason: "Endikatè yo poko pare."
+      reason: "Endikatè yo poko pare.",
+      candleTime: last.time
     };
   }
 
   let buyScore = 0;
   let sellScore = 0;
 
+  // Tandans EMA.
   if (ema12 > ema26) buyScore++;
   if (ema12 < ema26) sellScore++;
 
+  // Pri parapò ak EMA12.
   if (last.close > ema12) buyScore++;
   if (last.close < ema12) sellScore++;
 
+  // Direksyon bouji fèmen an.
   if (last.close > previous.close) buyScore++;
   if (last.close < previous.close) sellScore++;
 
+  // RSI: evite antre lè mache a twò pwolonje.
   if (rsi >= 50 && rsi <= 68) buyScore++;
   if (rsi <= 50 && rsi >= 32) sellScore++;
 
@@ -368,16 +529,16 @@ function analyzeCandles(rawCandles) {
 
   const entry = last.close;
 
-  const sl = signal === "BUY"
-    ? entry - (atr * 1.5)
+  const stopLoss = signal === "BUY"
+    ? entry - atr * 1.5
     : signal === "SELL"
-      ? entry + (atr * 1.5)
+      ? entry + atr * 1.5
       : null;
 
-  const tp = signal === "BUY"
-    ? entry + (atr * 2)
+  const takeProfit = signal === "BUY"
+    ? entry + atr * 2
     : signal === "SELL"
-      ? entry - (atr * 2)
+      ? entry - atr * 2
       : null;
 
   return {
@@ -390,42 +551,66 @@ function analyzeCandles(rawCandles) {
     ema12: Number(ema12.toFixed(6)),
     ema26: Number(ema26.toFixed(6)),
     atr: Number(atr.toFixed(6)),
-    stopLoss: sl === null ? null : Number(sl.toFixed(6)),
-    takeProfit: tp === null ? null : Number(tp.toFixed(6)),
+    stopLoss: stopLoss === null
+      ? null
+      : Number(stopLoss.toFixed(6)),
+    takeProfit: takeProfit === null
+      ? null
+      : Number(takeProfit.toFixed(6)),
     candleTime: last.time,
     reason: signal === "WAIT"
-      ? "Konfimasyon yo pa ase."
-      : "Siyal konfime sou bouji fèmen."
+      ? "Konfimasyon teknik yo pa ase."
+      : "Analiz baze sou bouji fèmen."
   };
 }
 
-function combineAnalyses(results) {
-  const values = Object.values(results);
+/* =====================================================
+   MULTI-TIMEFRAME CONFIRMATION
+===================================================== */
 
-  const buy = values.filter(x => x.signal === "BUY").length;
-  const sell = values.filter(x => x.signal === "SELL").length;
+function combineAnalyses(results, selectedTF = "1m") {
+  const timeframes = ["1m", "5m", "15m"];
+
+  const buy = timeframes.filter(
+    tf => results[tf]?.signal === "BUY"
+  ).length;
+
+  const sell = timeframes.filter(
+    tf => results[tf]?.signal === "SELL"
+  ).length;
 
   let signal = "WAIT";
 
-  if (results["1m"]?.signal === "BUY" && buy >= 2) {
+  // M1 dwe dakò ak omwen youn nan lòt timeframe yo.
+  if (
+    results["1m"]?.signal === "BUY" &&
+    buy >= 2
+  ) {
     signal = "BUY";
-  } else if (results["1m"]?.signal === "SELL" && sell >= 2) {
+  } else if (
+    results["1m"]?.signal === "SELL" &&
+    sell >= 2
+  ) {
     signal = "SELL";
   }
 
-  const selected = results["1m"] || {};
+  const selected = results[selectedTF] || {};
+
+  const confirmation = signal === "BUY"
+    ? `${buy}/3`
+    : signal === "SELL"
+      ? `${sell}/3`
+      : `${Math.max(buy, sell)}/3`;
 
   return {
     signal,
-    confirmation: signal === "BUY"
-      ? `${buy}/3`
-      : signal === "SELL"
-        ? `${sell}/3`
-        : `${Math.max(buy, sell)}/3`,
+    confirmation,
     price: selected.price ?? null,
     rsi: selected.rsi ?? null,
     stopLoss: selected.stopLoss ?? null,
     takeProfit: selected.takeProfit ?? null,
+    candleTime: selected.candleTime ?? null,
+    selectedTimeframe: selectedTF,
     reason: signal === "WAIT"
       ? "Tann konfimasyon M1/M5/M15."
       : "M1 ak omwen yon lòt timeframe dakò.",
@@ -433,9 +618,9 @@ function combineAnalyses(results) {
   };
 }
 
-/* =========================
-   ROUTE HELPERS
-========================= */
+/* =====================================================
+   ROUTE VALIDATION HELPERS
+===================================================== */
 
 function getQuery(request) {
   return new URL(request.url).searchParams;
@@ -447,495 +632,4 @@ function validMarket(value) {
 
 function validTimeframe(value) {
   return Object.prototype.hasOwnProperty.call(TF, value);
-}/* =========================
-   ORIJ TRADING AI PRO
-   HTML INTERFACE
-========================= */
-
-const HTML = `<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#07111f">
-<title>ORIJ TRADING AI PRO</title>
-
-<style>
-*{box-sizing:border-box}
-body{
-  margin:0;
-  padding:15px;
-  background:#07111f;
-  color:#fff;
-  font-family:Arial,sans-serif
 }
-.container{max-width:600px;margin:auto}
-header{text-align:center;padding:15px}
-.logo{
-  font-size:34px;
-  font-weight:900;
-  color:#00e5a0;
-  letter-spacing:2px
-}
-.subtitle{color:#91a5bd;font-size:12px}
-.card{
-  background:#101f32;
-  border:1px solid #203650;
-  border-radius:14px;
-  padding:16px;
-  margin-bottom:14px
-}
-label{display:block;color:#a9bdd2;margin:12px 0 7px}
-select,button{
-  width:100%;
-  padding:13px;
-  border-radius:9px;
-  border:1px solid #34506b;
-  background:#091727;
-  color:white;
-  font-size:15px
-}
-button{cursor:pointer;font-weight:bold}
-button.active,.primary{
-  background:#00a978;
-  border-color:#00a978;
-  color:#001b13
-}
-.tf{display:flex;gap:8px}
-.tf button{flex:1}
-.status{color:#00e5a0;font-size:13px}
-.signal{
-  text-align:center;
-  font-size:35px;
-  font-weight:900;
-  padding:20px
-}
-.buy{color:#00e5a0}
-.sell{color:#ff526b}
-.wait{color:#ffcf57}
-.grid{
-  display:grid;
-  grid-template-columns:1fr 1fr;
-  gap:10px
-}
-.metric{
-  background:#091727;
-  padding:12px;
-  border-radius:9px
-}
-.metric small{display:block;color:#91a5bd}
-.metric strong{display:block;margin-top:7px;font-size:17px}
-.note{font-size:12px;color:#91a5bd;line-height:1.5}
-.row{display:flex;align-items:center;gap:8px}
-.row input{width:18px;height:18px}
-</style>
-</head>
-
-<body>
-<div class="container">
-
-<header>
-  <div class="logo">ORIJ</div>
-  <div><b>TRADING AI PRO</b></div>
-  <div class="subtitle">PROFESSIONAL SIGNAL SYSTEM</div>
-  <div class="subtitle">FOREX + POCKET OPTION OTC</div>
-</header>
-
-<div class="card">
-  <div class="status" id="connection">Connexion en cours...</div>
-
-  <label>Marché</label>
-  <select id="market">
-    <option value="otc">POCKET OPTION OTC</option>
-    <option value="forex">FOREX</option>
-  </select>
-
-  <label>Choisir une paire</label>
-  <select id="symbol">
-    <option value="">Chargement des paires...</option>
-  </select>
-
-  <label>Timeframe d'entrée</label>
-  <div class="tf">
-    <button class="active" data-tf="1m">M1</button>
-    <button data-tf="5m">M5</button>
-    <button data-tf="15m">M15</button>
-  </div>
-
-  <div class="row" style="margin-top:15px">
-    <input type="checkbox" id="automatic" checked>
-    <label for="automatic" style="margin:0">Analiz otomatik</label>
-  </div>
-
-  <button class="primary" id="analyze" style="margin-top:15px">
-    ANALYZE MARKET
-  </button>
-</div>
-
-<div class="card">
-  <div class="subtitle">SIYAL ANALIZ</div>
-  <div class="signal wait" id="signal">WAIT</div>
-  <div style="text-align:center">
-    Konfimasyon: <b id="confirmation">0/3</b>
-  </div>
-  <p class="note" id="reason" style="text-align:center">
-    Ap tann done mache a...
-  </p>
-</div>
-
-<div class="card">
-  <div class="grid">
-    <div class="metric">
-      <small>Pri aktyèl</small>
-      <strong id="price">--</strong>
-    </div>
-    <div class="metric">
-      <small>RSI 14</small>
-      <strong id="rsi">--</strong>
-    </div>
-    <div class="metric">
-      <small>STOP LOSS</small>
-      <strong id="sl">--</strong>
-    </div>
-    <div class="metric">
-      <small>TAKE PROFIT</small>
-      <strong id="tp">--</strong>
-    </div>
-    <div class="metric">
-      <small>Timeframe</small>
-      <strong id="timeframe">M1</strong>
-    </div>
-    <div class="metric">
-      <small>Payout</small>
-      <strong id="payout">--</strong>
-    </div>
-  </div>
-</div>
-
-<div class="card">
-  <div class="subtitle">SOUS DONE</div>
-  <p id="source">--</p>
-  <div class="subtitle">DÈNYE BOUJI FÈMEN</div>
-  <p id="candleTime">--</p>
-  <div class="subtitle">TAN KI RETE</div>
-  <div style="font-size:25px;font-weight:bold" id="countdown">--:--</div>
-</div>
-
-<p class="note">
-ORIJ bay analiz teknik, li pa garanti rezilta tranzaksyon.
-Toujou verifye pri ak kondisyon mache a anvan ou pran desizyon.
-</p>
-
-</div>
-
-<script>
-(function(){
-  var market = document.getElementById("market");
-  var symbol = document.getElementById("symbol");
-  var signal = document.getElementById("signal");
-  var connection = document.getElementById("connection");
-  var selectedTF = "1m";
-  var busy = false;
-  var lastResult = null;
-  var timer = null;
-
-  function api(path){
-    return fetch(path,{cache:"no-store"}).then(function(r){
-      return r.json().then(function(data){
-        if(!r.ok) throw new Error(data.error || "API error");
-        return data;
-      });
-    });
-  }
-
-  function showError(error){
-    connection.textContent = "ERÈ: " + error.message;
-    connection.style.color = "#ff526b";
-    signal.textContent = "WAIT";
-    signal.className = "signal wait";
-  }
-
-  function loadSymbols(){
-    connection.textContent = "Chajman pè yo...";
-    symbol.innerHTML = "<option>Chargement...</option>";
-
-    api("/symbols?market=" + market.value)
-      .then(function(data){
-        var list = data.symbols || [];
-        symbol.innerHTML = "";
-
-        if(!list.length){
-          symbol.innerHTML = "<option value=''>Pa gen pè disponib</option>";
-          connection.textContent = "Pa gen enstriman disponib.";
-          return;
-        }
-
-        list.forEach(function(item){
-          var option = document.createElement("option");
-          option.value = item.symbol;
-          option.textContent = item.name || item.symbol;
-          option.dataset.payout = item.payout || 0;
-          symbol.appendChild(option);
-        });
-
-        connection.textContent = market.value.toUpperCase() + " CONNECTED";
-        analyze();
-      })
-      .catch(showError);
-  }
-
-  function analyze(){
-    if(busy || !symbol.value) return;
-    busy = true;
-
-    connection.textContent = "Analiz mache a...";
-
-    api("/analyze?market=" + market.value +
-        "&symbol=" + encodeURIComponent(symbol.value))
-      .then(function(data){
-        lastResult = data;
-
-        var s = data.signal || "WAIT";
-        signal.textContent = s;
-        signal.className = "signal " +
-          (s === "BUY" ? "buy" : s === "SELL" ? "sell" : "wait");
-
-        document.getElementById("confirmation").textContent =
-          data.confirmation || "0/3";
-
-        document.getElementById("reason").textContent =
-          data.reason || "";
-
-        document.getElementById("price").textContent =
-          data.price == null ? "--" : data.price;
-
-        document.getElementById("rsi").textContent =
-          data.rsi == null ? "--" : data.rsi;
-
-        document.getElementById("sl").textContent =
-          data.stopLoss == null ? "--" : data.stopLoss;
-
-        document.getElementById("tp").textContent =
-          data.takeProfit == null ? "--" : data.takeProfit;
-
-        document.getElementById("timeframe").textContent =
-          selectedTF.toUpperCase();
-
-        var selected = symbol.options[symbol.selectedIndex];
-        document.getElementById("payout").textContent =
-          selected && selected.dataset.payout
-            ? selected.dataset.payout + "%"
-            : "--";
-
-        document.getElementById("source").textContent =
-          market.value === "otc" ? "OTCFeed" : "Twelve Data";
-
-        document.getElementById("candleTime").textContent =
-          data.timeframes && data.timeframes[selectedTF] &&
-          data.timeframes[selectedTF].candleTime
-            ? new Date(data.timeframes[selectedTF].candleTime * 1000).toLocaleString()
-            : "--";
-
-        connection.textContent = "DONE • " + market.value.toUpperCase();
-        connection.style.color = "#00e5a0";
-      })
-      .catch(showError)
-      .finally(function(){busy = false;});
-  }
-
-  market.addEventListener("change",loadSymbols);
-  symbol.addEventListener("change",analyze);
-
-  document.getElementById("analyze")
-    .addEventListener("click",analyze);
-
-  document.querySelectorAll("[data-tf]").forEach(function(button){
-    button.addEventListener("click",function(){
-      document.querySelectorAll("[data-tf]").forEach(function(b){
-        b.classList.remove("active");
-      });
-
-      button.classList.add("active");
-      selectedTF = button.dataset.tf;
-      document.getElementById("timeframe").textContent =
-        selectedTF.toUpperCase();
-      analyze();
-    });
-  });
-
-  function updateCountdown(){
-    var seconds = 60;
-
-    if(selectedTF === "5m") seconds = 300;
-    if(selectedTF === "15m") seconds = 900;
-
-    var now = Math.floor(Date.now()/1000);
-    var remaining = seconds - (now % seconds);
-
-    var m = Math.floor(remaining/60);
-    var s = remaining%60;
-
-    document.getElementById("countdown").textContent =
-      String(m).padStart(2,"0") + ":" +
-      String(s).padStart(2,"0");
-  }
-
-  setInterval(function(){
-    updateCountdown();
-
-    if(document.getElementById("automatic").checked){
-      analyze();
-    }
-  },20000);
-
-  setInterval(updateCountdown,1000);
-
-  loadSymbols();
-  updateCountdown();
-})();
-</script>
-</body>
-</html>`;
-
-/* =========================
-   MAIN WORKER ROUTER
-========================= */
-
-export default {
-  async fetch(request, env) {
-    if (request.method === "OPTIONS") {
-      return cors();
-    }
-
-    if (request.method !== "GET") {
-      return json({ error: "Metòd sa a pa disponib." }, 405);
-    }
-
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const params = url.searchParams;
-
-    try {
-      if (path === "/") {
-        return new Response(HTML, {
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-            "cache-control": "no-store"
-          }
-        });
-      }
-
-      if (path === "/health") {
-        return json({
-          ok: true,
-          service: "ORIJ TRADING AI PRO",
-          otcfeed_key_configured: !!env.OTCFEED_API_KEY,
-          twelve_data_key_configured: !!env.TWELVE_DATA_API_KEY
-        });
-      }
-
-      if (path === "/symbols") {
-        const market = params.get("market");
-
-        if (!validMarket(market)) {
-          return json({ error: "Market dwe otc oswa forex." }, 400);
-        }
-
-        const symbols = market === "otc"
-          ? await getOTCSymbols(env)
-          : await getForexSymbols(env);
-
-        return json({
-          ok: true,
-          market,
-          count: symbols.length,
-          symbols
-        });
-      }
-
-      if (path === "/candles") {
-        const market = params.get("market");
-        const symbol = params.get("symbol");
-        const timeframe = params.get("timeframe") || "1m";
-
-        if (!validMarket(market) || !symbol || !validTimeframe(timeframe)) {
-          return json({ error: "Paramèt candles yo pa valab." }, 400);
-        }
-
-        const candles = market === "otc"
-          ? await getOTCCandles(env, symbol, timeframe)
-          : await getForexCandles(env, symbol, timeframe);
-
-        return json({
-          ok: true,
-          market,
-          symbol,
-          timeframe,
-          count: candles.length,
-          candles
-        });
-      }
-
-      if (path === "/analyze") {
-        const market = params.get("market");
-        const symbol = params.get("symbol");
-
-        if (!validMarket(market) || !symbol) {
-          return json({ error: "Market oswa symbol pa valab." }, 400);
-        }
-
-        const results = {};
-
-        for (const timeframe of ["1m", "5m", "15m"]) {
-          const candles = market === "otc"
-            ? await getOTCCandles(env, symbol, timeframe)
-            : await getForexCandles(env, symbol, timeframe);
-
-          results[timeframe] = analyzeCandles(candles);
-        }
-
-        return json({
-          ok: true,
-          market,
-          symbol,
-          ...combineAnalyses(results)
-        });
-      }
-
-      if (path === "/price") {
-        const market = params.get("market");
-        const symbol = params.get("symbol");
-        const timeframe = params.get("timeframe") || "1m";
-
-        if (!validMarket(market) || !symbol || !validTimeframe(timeframe)) {
-          return json({ error: "Paramèt price yo pa valab." }, 400);
-        }
-
-        const candles = market === "otc"
-          ? await getOTCCandles(env, symbol, timeframe)
-          : await getForexCandles(env, symbol, timeframe);
-
-        const last = candles.filter(c => c.complete).slice(-1)[0];
-
-        if (!last) {
-          return json({ error: "Pa gen pri disponib." }, 404);
-        }
-
-        return json({
-          ok: true,
-          symbol,
-          price: last.close,
-          time: last.time
-        });
-      }
-
-      return json({ error: "Pwen final sa a pa egziste." }, 404);
-
-    } catch (error) {
-      return json({
-        ok: false,
-        error: error.message || "Erè sèvè."
-      }, 500);
-    }
-  }
-};
